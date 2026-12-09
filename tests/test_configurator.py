@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 from qwen_configurator import assets, cli, machine, machine_linux, policy, workload
 from qwen_configurator.common import ConfigError, atomic_json
 from qwen_configurator.report import create_report
-from qwen_configurator.server import TrialError, runtime_probe, timing_metrics
+from qwen_configurator.server import TrialError, audit_placement, runtime_probe, timing_metrics
 from qwen_configurator.store import Store
 from qwen_configurator.tune import Tuner, quality_summary, rank
 
@@ -303,11 +303,28 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("131072", argv)
         self.assertIn("table.gguf", argv)
         self.assertIn("all", argv)
+        self.assertEqual(argv[argv.index("--verbosity") + 1], "4")
+        audit_argv = command.args(self.base, 8080, audit=True)
+        self.assertEqual(audit_argv[audit_argv.index("--verbosity") + 1], "5")
         for forbidden in ("--seed", "--ignore-eos", "--no-cache-prompt", "--n-cpu-ffn", "--no-kv-offload", "--verbose"):
             self.assertNotIn(forbidden, argv)
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_placement_audit_accepts_host_memory_and_rejects_gpu_buffers(self):
+        tensor = "blk.0.ffn_down_exps.weight"
+        model = SimpleNamespace(blocks=1, expert_tensors=(tensor,))
+        runtime = SimpleNamespace(command=SimpleNamespace(device="CUDA0"), profile=SimpleNamespace(experts=1))
+        layers = ["layer 0 assigned to device CUDA0\n", "layer 1 assigned to device CUDA0\n"]
+        for buffer in ("CPU", "CPU_Mapped", "CUDA_Host", "CUDA0"):
+            with self.subTest(buffer=buffer):
+                runtime.startup = [*layers, f"tensor {tensor} (110 MiB iq3_s) buffer type overridden to {buffer}\n"]
+                if buffer == "CUDA0":
+                    with self.assertRaisesRegex(TrialError, "unexpected CPU tensor overrides"):
+                        audit_placement(runtime, model)
+                else:
+                    self.assertEqual(audit_placement(runtime, model)["experts"], 1)
+
     def test_trial_dedup_and_recovery(self):
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "trials.sqlite3"

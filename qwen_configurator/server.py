@@ -404,7 +404,9 @@ def audit_placement(server, model):
              assigned.get(max(assigned, default=-1)) == device, "Layer placement audit found non-CUDA transformer placement.")
     overrides = dict(re.findall(r"tensor (\S+) \([^\n]*\) buffer type overridden to (\S+)", log))
     expected_names = {name for name in model.expert_tensors if int(name.split(".")[1]) < server.profile.experts}
-    _require(set(overrides) == expected_names and all(name.upper().startswith("CPU") for name in overrides.values()),
+    # CUDA's pinned host buffers also store CPU expert weights in system RAM.
+    _require(set(overrides) == expected_names and all(
+        name.upper().startswith("CPU") or re.fullmatch(r"CUDA\d*_Host", name, re.I) for name in overrides.values()),
              "Expert placement audit found missing or unexpected CPU tensor overrides.")
     _require(not re.search(r"(?:tensor\s+)(?:blk\.\d+\.(?!ffn_(?:up|down|gate|gate_up)_(?:ch)?exps)|output\.)"
                            r"[^\n]*(?:preferred|fallback)[^\n]*\bCPU\b", log, re.I),

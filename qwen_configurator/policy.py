@@ -7,7 +7,7 @@ import sys
 from .common import CONTEXT, ConfigError
 
 
-VERSION = 1
+VERSION = 2
 KV_PAIRS = (("f16", "f16"), ("q8_0", "f16"), ("q8_0", "q8_0"), ("q8_0", "q4_0"), ("q4_0", "q4_0"))
 BATCHES = (64, 128, 256, 512, 1024, 2048, 4096)
 UBATCHES = (32, 64, 128, 256, 512, 1024)
@@ -72,7 +72,8 @@ RULES = {
     "spec": rule("--spec-type", "launcher", "none", "none/draft-mtp", "Target verification and draft activity", "Embedded MTP head"),
     "draft": rule("--spec-draft-n-max", "launcher", None, "1/2/3", "Proposed and accepted drafts", "Active MTP"),
     "image_batch": rule("--mtmd-batch-max-tokens", "launcher", "runtime", "256/512/1024", "Visual token count and encoding time", "Vision projector batching"),
-    "log": rule("--verbosity --log-verbosity -lv", "benchmark", "runtime", "5", "Placement diagnostics", "Separate placement audit"),
+    "log": rule("--verbosity --log-verbosity -lv", "launcher", 4, "4 for startup, 5 for placement audits",
+                "Model metadata and resolved runtime settings"),
     "audit_logs": rule("--log-file", "runtime", "runtime", "unchanged", "Child output captured by launcher"),
     "prompt_cache": rule("--cache-prompt --no-cache-prompt", "benchmark", "runtime", "request cache_prompt=false", "Zero cached prompt tokens"),
     "slot_path": rule("--slot-save-path", "benchmark", "runtime", "private temporary directory", "Confirmed slot erase"),
@@ -280,8 +281,7 @@ class Command:
             append("spec", "none", required=False)
         if profile.image_batch is not None:
             append("image_batch", profile.image_batch)
-        if audit:
-            append("log", 5)
+        append("log", 5 if audit else 4)
         if slot_path is not None:
             append("slot_path", slot_path, required=False)
         return args

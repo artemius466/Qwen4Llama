@@ -85,7 +85,7 @@ Qwen4 mixes recurrent layers with sparse-attention layers and keeps additional i
 | Other speculative methods | Leave external `--spec-draft-model`, draft repository options, lookup caches, speculative n-gram switches, and synthetic acceptance controls unset. The downloaded Q8_0 n-gram file supplies **model embeddings**. Passing it to `--lookup-cache-static` would select the wrong mechanism. |
 | Vision fidelity | Preserve projector precision, GPU placement, image bytes, and the model's `--image-min-tokens` / `--image-max-tokens`. Leave video options at default. Lowering image resolution or token limits changes the input seen by the model. |
 | Other devices and kernel overrides | Omit multi-GPU `--tensor-split`, split modes other than `none`, RPC, NUMA policies, `--no-host`, experimental backend sampling, and forced CUDA kernel or allocator environment overrides. Use the kernels shipped with the pinned CUDA 13 build. |
-| OS and service controls | Use normal `--prio` and `--prio-batch` and retain default polling, HTTP threads, and log verbosity for comparable runs. Exclude memory locking, direct I/O, pagefile changes, GPU overclocking, driver changes, and power-plan changes. Server UI, network, authentication, and tool options stay outside candidate generation. |
+| OS and service controls | Use normal `--prio` and `--prio-batch` and retain default polling and HTTP threads. Use log verbosity 4 to verify startup settings and 5 for separate placement audits. Exclude memory locking, direct I/O, pagefile changes, GPU overclocking, driver changes, and power-plan changes. Server UI, network, authentication, and tool options stay outside candidate generation. |
 
 ### 3.5 Keep timing controls out of saved profiles
 
