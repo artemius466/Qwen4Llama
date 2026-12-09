@@ -1,9 +1,12 @@
 import ctypes
+import errno
 import os
 import platform
 import re
+import socket
 import statistics
 import struct
+import sys
 import threading
 import time
 from ctypes import wintypes
@@ -13,7 +16,14 @@ from dataclasses import dataclass
 import psutil
 import pynvml as nv
 
+from . import machine_linux
 from .common import ConfigError, GIB, MIB
+
+
+def driver_hint():
+    if sys.platform == "linux":
+        return "Run nvidia-smi and check the Ubuntu NVIDIA driver and GPU access."
+    return "Run nvidia-smi and check the installed NVIDIA driver."
 
 
 def pci_key(address):
@@ -23,6 +33,17 @@ def pci_key(address):
 
 @contextmanager
 def gpu_session(uuid):
+    if sys.platform == "linux":
+        # Abstract sockets provide a kernel-owned name shared by launchers using different cache directories.
+        with socket.socket(socket.AF_UNIX) as lock:
+            try:
+                lock.bind(f"\0Qwen4Llama-{uuid}")
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE:
+                    raise ConfigError("Another Qwen4 launcher is using this CUDA adapter.") from exc
+                raise
+            yield
+        return
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
     kernel.CreateMutexW.restype = wintypes.HANDLE
@@ -49,23 +70,31 @@ def gpu_session(uuid):
 
 
 def cuda_devices():
-    cuda = ctypes.WinDLL("nvcuda.dll")
+    library = "libcuda.so.1" if sys.platform == "linux" else "nvcuda.dll"
+    try:
+        cuda = ctypes.CDLL(library) if sys.platform == "linux" else ctypes.WinDLL(library)
+    except OSError as exc:
+        raise ConfigError(f"Could not load the NVIDIA driver library {library}. {driver_hint()} {exc}") from exc
     count = ctypes.c_int()
-    if cuda.cuInit(0) or cuda.cuDeviceGetCount(ctypes.byref(count)):
-        raise ConfigError("The NVIDIA CUDA driver could not enumerate visible devices.")
+    status = cuda.cuInit(0) or cuda.cuDeviceGetCount(ctypes.byref(count))
+    if status == 100 or (status == 0 and count.value == 0):
+        raise ConfigError(f"The NVIDIA CUDA driver sees no GPU. Check CUDA_VISIBLE_DEVICES. {driver_hint()}")
+    if status:
+        raise ConfigError(f"The NVIDIA CUDA driver could not enumerate visible devices (CUDA error {status}). {driver_hint()}")
     devices = {}
+    get_luid = getattr(cuda, "cuDeviceGetLuid", None) if sys.platform == "win32" else None
     for ordinal in range(count.value):
         device = ctypes.c_int()
         address = ctypes.create_string_buffer(32)
         if cuda.cuDeviceGet(ctypes.byref(device), ordinal) or cuda.cuDeviceGetPCIBusId(address, len(address), device):
             raise ConfigError("The CUDA driver did not return PCI identity for its visible device.")
-        luid = ctypes.create_string_buffer(8)
-        node = ctypes.c_uint()
-        get_luid = getattr(cuda, "cuDeviceGetLuid", None)
         adapter = None
-        if get_luid and not get_luid(luid, ctypes.byref(node), device):
-            low, high = struct.unpack("<II", luid.raw)
-            adapter = f"luid_0x{high:08x}_0x{low:08x}"
+        if get_luid:
+            luid = ctypes.create_string_buffer(8)
+            node = ctypes.c_uint()
+            if not get_luid(luid, ctypes.byref(node), device):
+                low, high = struct.unpack("<II", luid.raw)
+                adapter = f"luid_0x{high:08x}_0x{low:08x}"
         devices[pci_key(address.value.decode("ascii"))] = (ordinal, adapter)
     return devices
 
@@ -81,6 +110,10 @@ class Cpu:
 
 def topology():
     affinity = tuple(sorted(psutil.Process().cpu_affinity()))
+    if not affinity:
+        raise ConfigError("No accessible CPU cores were found.")
+    if sys.platform == "linux":
+        return Cpu(machine_linux.physical_cores(affinity), len(affinity), None, None, affinity)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     size = wintypes.DWORD()
     kernel.GetLogicalProcessorInformationEx(0, None, ctypes.byref(size))
@@ -181,9 +214,14 @@ class WindowsCounters:
 
 class Machine:
     def __init__(self, preferred_uuid=None):
-        if os.name != "nt" or platform.machine().lower() not in ("amd64", "x86_64") or struct.calcsize("P") != 8:
-            raise ConfigError("This launcher requires Windows x64.")
-        nv.nvmlInit()
+        if (sys.platform not in ("linux", "win32") or platform.machine().lower() not in ("amd64", "x86_64")
+                or struct.calcsize("P") != 8):
+            raise ConfigError("This launcher requires Windows x64 or Ubuntu Server x64.")
+        self.linux = sys.platform == "linux"
+        try:
+            nv.nvmlInit()
+        except nv.NVMLError as exc:
+            raise ConfigError(f"NVIDIA driver check failed (NVML: {exc}). {driver_hint()}") from exc
         try:
             visible = cuda_devices()
             options = []
@@ -204,6 +242,12 @@ class Machine:
             self.vram = nv.nvmlDeviceGetMemoryInfo(self.handle).total
             self.ram = psutil.virtual_memory().total
             self.cpu = topology()
+            if self.linux:
+                try:
+                    distro = platform.freedesktop_os_release().get("PRETTY_NAME", "Linux")
+                except OSError:
+                    distro = "Linux"
+                self.system_version = f"{distro} | {platform.release()} | {platform.machine()}"
             self.vram_reserve = max(512 * MIB, self.vram // 20)
             self.ram_reserve = max(2 * GIB, self.ram // 10)
         except BaseException:
@@ -214,23 +258,29 @@ class Machine:
         nv.nvmlShutdown()
 
     def hardware(self):
+        system = {"linux": self.system_version} if self.linux else {"windows": platform.version()}
+        cpu = platform.processor()
+        if self.linux and not cpu:
+            cpu = platform.machine()
         return {"gpu": self.name, "gpu_uuid": self.uuid, "pci": self.bus, "driver": self.driver,
-                "compute": list(self.compute), "cpu": platform.processor(), "windows": platform.version(),
+                "compute": list(self.compute), "cpu": cpu, **system,
                 "vram": self.vram, "ram": self.ram, "physical": self.cpu.physical, "logical": self.cpu.logical,
                 "affinity": list(self.cpu.affinity), "performance_mask": self.cpu.performance_mask,
                 "visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
                 "device_order": os.environ.get("CUDA_DEVICE_ORDER")}
 
-    def check_cuda(self, version):
+    def check_cuda(self, version="13"):
         if int(self.driver.split(".")[0]) < 580 or self.cuda_driver < 13000:
-            raise ConfigError(f"Driver {self.driver} does not meet the minimum driver requirement for CUDA {version}.")
+            raise ConfigError(f"NVIDIA driver {self.driver} does not support CUDA {version}. "
+                              f"Install a compatible driver from the R580 series or newer. {driver_hint()}")
         if self.compute < (7, 5):
             raise ConfigError(f"{self.name} has compute capability {self.compute[0]}.{self.compute[1]}. CUDA 13 needs 7.5 or later.")
 
     def current(self):
         info = nv.nvmlDeviceGetMemoryInfo(self.handle)
-        return {"used_vram": info.used, "free_vram": info.free, "free_ram": psutil.virtual_memory().available,
-                "free_commit": commit_available()}
+        available = psutil.virtual_memory().available
+        commit = machine_linux.commit_available(available) if self.linux else commit_available()
+        return {"used_vram": info.used, "free_vram": info.free, "free_ram": available, "free_commit": commit}
 
     def idle(self, seconds=10):
         start = time.monotonic()
@@ -285,8 +335,9 @@ class Monitor:
         self.thread.join()
 
     def _sample(self):
-        counters = WindowsCounters()
+        counters = None
         try:
+            counters = machine_linux.LinuxCounters() if self.machine.linux else WindowsCounters()
             while not self.stop.is_set():
                 row = self.machine.current()
                 row.update(phase=self.phase, at=time.monotonic(), rss=0, read_bytes=0, page_faults=0)
@@ -295,18 +346,21 @@ class Monitor:
                 if process:
                     try:
                         mem = process.memory_info()
-                        row.update(rss=mem.rss, page_faults=getattr(mem, "num_page_faults", 0),
-                                   read_bytes=process.io_counters().read_bytes)
-                        vram = self.machine.process_vram(process.pid) if vram is None else vram
-                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        row["rss"] = mem.rss
+                        row["page_faults"] = (machine_linux.process_faults(process.pid) if self.machine.linux
+                                              else getattr(mem, "num_page_faults", 0))
+                        row["read_bytes"] = process.io_counters().read_bytes
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, FileNotFoundError, ProcessLookupError, PermissionError):
                         pass
+                    vram = self.machine.process_vram(process.pid) if vram is None else vram
                 row.update(process_vram=vram, page_reads_per_s=pages)
                 self.samples.append(row)
                 self.stop.wait(0.1)
         except (OSError, nv.NVMLError, ConfigError) as exc:
             self.error = str(exc)
         finally:
-            counters.close()
+            if counters is not None:
+                counters.close()
 
     def summary(self):
         rows = list(self.samples) or [dict(self.baseline, phase="load", rss=0, process_vram=None,

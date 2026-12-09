@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from xml.sax.saxutils import escape
 import os
+import shlex
 
 from reportlab.graphics.shapes import Circle, Drawing, Line, String
 from reportlab.lib import colors
@@ -67,6 +68,8 @@ def chart(rows, width=680, height=154):
 
 def create_report(path, data):
     ranked, final, attempts = data["ranked"], data["final"], data["attempts"]
+    hardware = data["hardware"]
+    linux = "linux" in hardware
     styles = getSampleStyleSheet()
     styles.add(ParagraphStyle("TitleDark", fontName="Helvetica-Bold", fontSize=25, leading=29, textColor=INK, spaceAfter=7))
     styles.add(ParagraphStyle("SectionDark", fontName="Helvetica-Bold", fontSize=14, leading=18, textColor=INK,
@@ -98,7 +101,7 @@ def create_report(path, data):
     if ranked:
         paragraph("Winning launch command", "SectionDark")
         pointer = ranked[0]["args"]
-        paragraph(powershell(pointer), "Command")
+        paragraph(shlex.join(pointer) if linux else powershell(pointer), "Command")
         rows = []
         for i, row in enumerate(ranked, 1):
             metric, score = row["summary"], row["quality"]
@@ -127,16 +130,18 @@ def create_report(path, data):
 
     story.append(PageBreak())
     paragraph("Measurements and validation", "TitleDark")
-    hardware = data["hardware"]
     paragraph(f"{hardware['gpu']} | driver {hardware['driver']} | "
               f"{hardware['vram']/GIB:.2f} GiB dedicated VRAM | {hardware['ram']/GIB:.2f} GiB physical RAM")
+    if linux:
+        paragraph(hardware["linux"])
     paragraph(f"CPU {hardware['cpu']} | {hardware['physical']} physical and {hardware['logical']} logical cores available")
     paragraph(f"Runtime {data['runtime']} | model commit {data['revision']} | policy v{data['policy']} | fixture v{data['fixture']}")
     paragraph(f"Experiment {data['experiment']}")
     idle, reserve = data["idle"], data["reserve"]
+    headroom = "allocation headroom" if linux else "commit headroom"
     paragraph(f"Ten-second idle median {idle['used_vram']/GIB:.2f} GiB dedicated VRAM, "
-              f"{idle['free_ram']/GIB:.2f} GiB available RAM and {idle['free_commit']/GIB:.2f} GiB available commit. "
-              f"Reserves were {reserve['vram']/GIB:.2f} GiB for VRAM and {reserve['ram']/GIB:.2f} GiB for RAM and commit.")
+              f"{idle['free_ram']/GIB:.2f} GiB available RAM and {idle['free_commit']/GIB:.2f} GiB {headroom}. "
+              f"Reserves were {reserve['vram']/GIB:.2f} GiB for VRAM and {reserve['ram']/GIB:.2f} GiB for RAM and {headroom}.")
     outcomes = Counter((item["recipe"]["stage"], item["outcome"]) for item in attempts)
     paragraph("Trials by stage and outcome", "SectionDark")
     if outcomes:
@@ -148,9 +153,14 @@ def create_report(path, data):
     if any(item["metrics"].get("boundary_stop") for row in final for item in row["performance"]):
         paragraph("The runtime reported a capacity stop on the last requested token in some full-slot trials. "
                   "Those trials evaluated all input, emitted all 256 tokens, and preserved the token history.")
-    paragraph("Prefill and decode rates use the server's timing fields. Memory was sampled every 100 ms using psutil, "
-              "Windows commit counters and NVML. Per-process dedicated memory uses Windows GPU counters when available "
-              "or NVML process accounting. Device-wide peaks include other activity.")
+    paragraph("Prefill and decode rates use the server's timing fields. Memory was sampled every 100 ms using psutil "
+              "and NVML. Device-wide peaks include other activity.")
+    if linux:
+        paragraph("Allocation headroom uses available RAM under normal overcommit and the remaining commit budget under "
+                  "strict overcommit. Paging uses system swap-in counters. Per-process VRAM uses NVML process accounting.")
+    else:
+        paragraph("Windows commit counters provide allocation headroom. Per-process dedicated memory uses Windows GPU "
+                  "counters when available or NVML process accounting.")
     ref = data.get("reference")
     if ref:
         paragraph(f"High-precision reference context {data['reference_context']:,} tokens. " +

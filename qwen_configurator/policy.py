@@ -2,6 +2,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 import os
 import re
+import sys
 
 from .common import CONTEXT, ConfigError
 
@@ -88,10 +89,16 @@ def child_environment(executable=None):
     environment = {key: value for key, value in os.environ.items()
                    if not key.upper().startswith(prefixes) or key.upper() in preserved}
     if executable is not None:
-        for key in ("APPDATA", "PROGRAMDATA"):
-            directory = environment.get(key)
-            if directory and (Path(directory) / "llama.cpp" / "config.ini").is_file():
-                environment[key] = str(executable.parent / "isolated-config")
+        if sys.platform == "linux":
+            # PyInstaller redirects the loader to its own bundled libraries for the launcher.
+            library_key = "LD_LIBRARY_PATH_ORIG" if hasattr(sys, "_MEIPASS") else "LD_LIBRARY_PATH"
+            libraries = environment.get(library_key)
+            environment["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(executable.parent), libraries)))
+        else:
+            for key in ("APPDATA", "PROGRAMDATA"):
+                directory = environment.get(key)
+                if directory and (Path(directory) / "llama.cpp" / "config.ini").is_file():
+                    environment[key] = str(executable.parent / "isolated-config")
     return environment
 
 

@@ -2,18 +2,20 @@ import hashlib
 import io
 import json
 import math
+import os
+import tarfile
 import tempfile
 import unittest
 import zipfile
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from qwen_configurator import assets, policy, workload
+from qwen_configurator import assets, cli, machine, machine_linux, policy, workload
 from qwen_configurator.common import ConfigError, atomic_json
 from qwen_configurator.report import create_report
-from qwen_configurator.server import TrialError, timing_metrics
+from qwen_configurator.server import TrialError, runtime_probe, timing_metrics
 from qwen_configurator.store import Store
 from qwen_configurator.tune import Tuner, quality_summary, rank
 
@@ -147,6 +149,119 @@ class AssetTests(unittest.TestCase):
                 self.assertEqual(companion.read_bytes(), data)
                 self.assertTrue(assets.verified(item, companion))
                 self.assertEqual(assets.place_companion(weights, table, item, root), companion)
+
+
+class UbuntuTests(unittest.TestCase):
+    def test_selects_matched_ubuntu_x64_cuda_archives(self):
+        names = ["llama-b13029-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                 "cudart-llama-b13029-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                 "llama-b13029-bin-ubuntu-cuda-13.6-x64.tar.gz",
+                 "cudart-llama-b13028-bin-ubuntu-cuda-13.6-x64.tar.gz",
+                 "llama-b13029-bin-ubuntu-cuda-13.6-arm64.tar.gz",
+                 "cudart-llama-b13029-bin-ubuntu-cuda-13.6-arm64.tar.gz",
+                 "llama-b13029-bin-win-cuda-13.6-x64.zip",
+                 "cudart-llama-bin-win-cuda-13.6-x64.zip"]
+        payload = {"tag_name": "b13029", "published_at": "2026-12-06", "assets": [published(name) for name in names]}
+        release = assets.resolve_release(lambda _: [payload], linux=True)
+        self.assertEqual((release.cuda, release.runtime.name, release.libraries.name, release.executable),
+                         ("13.5", names[0], names[1], "llama-server"))
+        self.assertEqual(assets.binary_pair(payload).runtime.name, names[-2])
+        self.assertIsNone(assets.binary_pair(dict(payload, assets=payload["assets"][2:]), linux=True))
+
+    @unittest.skipIf(os.name == "nt", "Linux archive executable permissions and symlinks")
+    def test_installs_linux_runtime_with_executable_and_library_links(self):
+        def pack(name, files):
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode="w:gz") as archive:
+                for filename, mode in files.items():
+                    member = tarfile.TarInfo(f"{name}/{filename}")
+                    if isinstance(mode, str):
+                        member.type = tarfile.SYMTYPE
+                        member.linkname = mode
+                        archive.addfile(member)
+                    else:
+                        member.size = 3
+                        member.mode = mode
+                        archive.addfile(member, io.BytesIO(b"ELF"))
+            return data.getvalue()
+
+        native = pack("llama-b13029", {"llama-server": 0o755, "libggml-cuda.so": 0o644,
+                                       "libllama.so.0": "libllama.so.0.1", "libllama.so.0.1": 0o644})
+        cuda = pack("cudart-llama-b13029-bin-ubuntu-cuda-13.5-x64",
+                    dict.fromkeys(("libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13"), 0o644))
+        release = assets.Release("b13029", "2026-12-06", "13.5",
+                                 assets.github_asset(published("llama.tar.gz", native)),
+                                 assets.github_asset(published("cudart.tar.gz", cuda)))
+        with tempfile.TemporaryDirectory() as work:
+            cache = Path(work)
+            directory, archives = assets.runtime_paths(cache, release)
+            for path, data in zip(archives, (native, cuda)):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            self.assertEqual(assets.runtime_budget(cache, release), (0, 18))
+            executable = assets.install_runtime(cache, release)
+            self.assertEqual(executable, directory / "llama-server")
+            self.assertTrue(os.access(executable, os.X_OK))
+            self.assertTrue((directory / "libllama.so.0").is_symlink())
+            self.assertTrue(assets.verify_runtime(directory, release.executable))
+            self.assertEqual(assets.runtime_budget(cache, release), (0, 0))
+            executable.chmod(0o644)
+            self.assertFalse(assets.verify_runtime(directory, release.executable))
+
+            unsafe = cache / "unsafe.tar.gz"
+            for name, mode in (("../../escaped", 0o755), ("link", "../../escaped"), ("link", "/")):
+                with self.subTest(name=name, mode=mode):
+                    unsafe.write_bytes(pack("llama-b13029", {name: mode}))
+                    with self.assertRaisesRegex(ConfigError, "Invalid runtime TAR"):
+                        assets._extract(unsafe, directory)
+
+    def test_driver_preflight_fails_before_network_lookup(self):
+        adapter = Mock(driver="570.86", cuda_driver=12080)
+        adapter.check_cuda.side_effect = lambda: machine.Machine.check_cuda(adapter)
+        with tempfile.TemporaryDirectory() as work, patch.object(cli, "Machine", return_value=adapter), \
+                patch.object(cli, "resolve_release") as find_release, patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(cli.main(["--check", "--quant", "IQ2_S", "--no-vision", "--cache", work]), 1)
+            self.assertIn("R580 series or newer", stderr.getvalue())
+        find_release.assert_not_called()
+        adapter.close.assert_called_once()
+
+    def test_linux_reports_missing_cuda_driver_library(self):
+        with patch("sys.platform", "linux"), patch.object(machine.ctypes, "CDLL", side_effect=OSError("missing")):
+            with self.assertRaisesRegex(ConfigError, r"libcuda\.so\.1.*nvidia-smi"):
+                machine.cuda_devices()
+
+    def test_linux_arm_is_rejected_before_driver_checks(self):
+        with patch("sys.platform", "linux"), patch.object(machine.platform, "machine", return_value="aarch64"), \
+                patch.object(machine.nv, "nvmlInit") as initialize_driver:
+            with self.assertRaisesRegex(ConfigError, "Ubuntu Server x64"):
+                machine.Machine()
+        initialize_driver.assert_not_called()
+
+    @unittest.skipIf(os.name == "nt", "POSIX native process fixture")
+    def test_frozen_linux_probes_preserve_runtime_library_and_gpu_paths(self):
+        with tempfile.TemporaryDirectory() as work, patch("sys.platform", "linux"), \
+                patch("sys._MEIPASS", "/bundled", create=True), patch.dict(os.environ, {
+                    "LD_LIBRARY_PATH": "/bundled:/drivers", "LD_LIBRARY_PATH_ORIG": "/drivers", "CUDA_VISIBLE_DEVICES": "3",
+                }):
+            executable = Path(work).resolve() / "llama-server"
+            executable.write_text('''#!/bin/sh
+[ "$LD_LIBRARY_PATH" = "$PWD:/drivers" ] && [ "$CUDA_VISIBLE_DEVICES" = 3 ] || exit 1
+case "$1" in
+  --version) echo 'llama.cpp x64 fixture' ;;
+  --help) echo '--device DEV' ;;
+  --list-devices) echo '  CUDA0: NVIDIA test adapter' ;;
+esac
+''')
+            executable.chmod(0o755)
+            device, version, inventory, _ = runtime_probe(executable, SimpleNamespace(name="NVIDIA test adapter", ordinal=0))
+            self.assertEqual((device, version), ("CUDA0", "llama.cpp x64 fixture"))
+            self.assertEqual(inventory.flag("device"), "--device")
+
+    def test_linux_memory_budget_respects_strict_overcommit(self):
+        with patch.object(Path, "read_text", return_value="0\n"):
+            self.assertEqual(machine_linux.commit_available(51200), 51200)
+        with patch.object(Path, "read_text", side_effect=["2\n", "CommitLimit: 100 kB\nCommitted_AS: 99 kB\n"]):
+            self.assertEqual(machine_linux.commit_available(51200), 1024)
 
 
 class PolicyTests(unittest.TestCase):

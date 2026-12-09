@@ -276,7 +276,7 @@ class Tuner:
         if memory["free_vram"] < self.machine.vram_reserve:
             raise TrialError("oom", "Observed dedicated VRAM crossed the configured reserve.")
         if memory["paging_samples"] >= max(30, int(memory["samples"] * .3)):
-            raise TrialError("unstable", "Sustained system hard-fault reads affected this trial.")
+            raise TrialError("unstable", "Sustained system paging affected this trial.")
         if memory["process_vram"] is not None and memory["vram_delta"] - memory["process_vram"] > 768 * MIB:
             raise TrialError("unstable", "Device-wide memory rose substantially beyond this child's GPU allocation.")
 

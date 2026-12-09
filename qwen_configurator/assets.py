@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import stat
+import tarfile
 import tempfile
 from urllib.error import URLError
 from urllib.parse import quote
@@ -57,6 +58,10 @@ class Release:
     runtime: Asset
     libraries: Asset
 
+    @property
+    def executable(self):
+        return "llama-server" if self.runtime.name.lower().endswith(".tar.gz") else "llama-server.exe"
+
 
 @dataclass(frozen=True)
 class Manifest:
@@ -78,21 +83,28 @@ def github_asset(raw):
                  (raw.get("digest") or "").removeprefix("sha256:"), str(raw["id"]))
 
 
-def binary_pair(release):
+def binary_pair(release, *, linux=False):
     by_kind = {"runtime": {}, "libraries": {}}
+    tag = release["tag_name"].lower()
     for raw in release.get("assets", []):
         name = raw["name"].lower()
-        cuda = re.search(r"(?:cudart|cuda)[-_]?(13\.\d+)(?:\.\d+)?(?=[-_\.])", name)
-        if not cuda or not name.endswith(".zip") or not re.search(r"(?:win|windows)[-_]", name):
-            continue
-        if not re.search(r"(?:x64|x86_64|amd64)(?:[-_\.]|$)", name):
-            continue
-        kind = "libraries" if "cudart" in name else "runtime"
-        if kind == "runtime" and not name.startswith("llama-"):
-            continue
-        if name.startswith("llama-") and not name.startswith(f"llama-{release['tag_name'].lower()}-"):
-            continue
-        version = cuda.group(1)
+        if linux:
+            cuda = re.fullmatch(rf"(cudart-)?llama-{re.escape(tag)}-bin-ubuntu-cuda-(13\.\d+)-x64\.tar\.gz", name)
+            if not cuda:
+                continue
+            kind = "libraries" if cuda.group(1) else "runtime"
+            version = cuda.group(2)
+        else:
+            cuda = re.search(r"(?:cudart|cuda)[-_]?(13\.\d+)(?:\.\d+)?(?=[-_\.])", name)
+            if not (cuda and name.endswith(".zip") and re.search(r"(?:win|windows)[-_]", name)
+                    and re.search(r"(?:x64|x86_64|amd64)(?:[-_\.]|$)", name)):
+                continue
+            kind = "libraries" if "cudart" in name else "runtime"
+            if kind == "runtime" and not name.startswith("llama-"):
+                continue
+            if name.startswith("llama-") and not name.startswith(f"llama-{tag}-"):
+                continue
+            version = cuda.group(1)
         if version in by_kind[kind]:
             raise ConfigError(f"Ambiguous {kind} archives for CUDA {version} in {release['tag_name']}.")
         by_kind[kind][version] = raw
@@ -104,7 +116,7 @@ def binary_pair(release):
                    github_asset(by_kind["runtime"][version]), github_asset(by_kind["libraries"][version]))
 
 
-def resolve_release(fetch=get_json, read=request):
+def resolve_release(fetch=get_json, read=request, *, linux=False):
     seen = set()
     for page in range(1, 11):
         releases = fetch(f"{GITHUB}?per_page=30&page={page}")
@@ -118,7 +130,7 @@ def resolve_release(fetch=get_json, read=request):
             if tag in seen:
                 continue
             seen.add(tag)
-            pair = binary_pair(release)
+            pair = binary_pair(release, linux=linux)
             if pair:
                 builds.append(pair)
                 continue
@@ -136,12 +148,13 @@ def resolve_release(fetch=get_json, read=request):
                     binary = fetch(f"{GITHUB}/tags/{quote(target)}")
                     if binary.get("published_at") and not binary.get("draft"):
                         seen.add(target)
-                        pair = binary_pair(binary)
+                        pair = binary_pair(binary, linux=linux)
                         if pair:
                             builds.append(pair)
         if builds:
             return max(builds, key=lambda build: (build.published, build.tag))
-    raise ConfigError("Official llama.cpp releases contain no matched Windows x64 CUDA 13 build.")
+    system = "Ubuntu" if linux else "Windows"
+    raise ConfigError(f"Official llama.cpp releases contain no matched {system} x64 CUDA 13 build.")
 
 
 def resolve_manifest(quant, vision, fetch=get_json, read=request):
@@ -274,20 +287,32 @@ def runtime_paths(cache, release):
     return cache / "runtime" / version, archives
 
 
-def runtime_inventory(directory):
-    files = {path.name.lower() for path in directory.iterdir() if path.is_file()}
-    needed = ("llama-server.exe", "ggml-cuda.dll", "cudart64_13.dll", "cublas64_13.dll", "cublaslt64_13.dll")
+def runtime_inventory(directory, executable="llama-server.exe"):
+    paths = sorted(directory.iterdir())
+    if executable == "llama-server":
+        needed = (executable, "libggml-cuda.so", "libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13")
+        paths = [path for path in paths if path.name != "installed.json"]
+        root = directory.resolve()
+        for path in paths:
+            if path.is_symlink() and (path.resolve().parent != root or not path.is_file()):
+                raise ConfigError(f"Invalid CUDA runtime symlink {path.name}.")
+        files = {path.name for path in paths if path.is_file()}
+    else:
+        needed = (executable, "ggml-cuda.dll", "cudart64_13.dll", "cublas64_13.dll", "cublaslt64_13.dll")
+        files = {path.name.lower() for path in paths if path.is_file()}
+        paths = [path for path in paths if path.suffix.lower() in {".dll", ".exe"}]
     missing = [name for name in needed if name not in files]
     if missing:
         raise ConfigError(f"CUDA runtime is missing {', '.join(missing)}.")
-    return {path.name: sha256(path) for path in sorted(directory.iterdir())
-            if path.is_file() and path.suffix.lower() in {".dll", ".exe"}}
+    if executable == "llama-server" and not os.access(directory / executable, os.X_OK):
+        raise ConfigError("llama-server cannot execute. Check its permissions and whether the cache volume is mounted noexec.")
+    return {path.name: sha256(path) for path in paths if path.is_file()}
 
 
-def verify_runtime(directory):
+def verify_runtime(directory, executable="llama-server.exe"):
     try:
-        return read_json(directory / "installed.json") == runtime_inventory(directory)
-    except (OSError, ConfigError, ValueError):
+        return read_json(directory / "installed.json") == runtime_inventory(directory, executable)
+    except (OSError, ConfigError, RuntimeError, ValueError):
         return False
 
 
@@ -338,9 +363,18 @@ class RemoteZip:
 
 def runtime_budget(cache, release, estimate_remote=False):
     directory, archives = runtime_paths(cache, release)
-    if verify_runtime(directory):
+    if verify_runtime(directory, release.executable):
         return 0, 0
     missing = sum(remaining(asset, path) for asset, path in zip((release.runtime, release.libraries), archives))
+    if release.executable == "llama-server":
+        if not missing:
+            size = 0
+            for path in archives:
+                with tarfile.open(path, "r|gz") as archive:
+                    size += sum(item.size for item in archive if item.isfile())
+            return 0, size
+        # A gzip tarball has no remotely seekable index. Read the actual sizes before extracting.
+        return missing, 5 * (release.runtime.size + release.libraries.size)
     if all(path.is_file() for path in archives) and not missing:
         with zipfile.ZipFile(archives[0]) as runtime, zipfile.ZipFile(archives[1]) as libraries:
             return missing, sum(item.file_size for archive in (runtime, libraries) for item in archive.infolist())
@@ -356,9 +390,9 @@ def runtime_budget(cache, release, estimate_remote=False):
 def install_runtime(cache, release, downstream_bytes=0):
     directory, archives = runtime_paths(cache, release)
     with locked(directory.with_suffix(".lock"), announce=True):
-        if verify_runtime(directory):
+        if verify_runtime(directory, release.executable):
             print(f"Using installed llama.cpp {release.tag} with CUDA {release.cuda}.", flush=True)
-            return directory / "llama-server.exe"
+            return directory / release.executable
         download(release.runtime, archives[0], label=f"llama.cpp {release.tag}")
         download(release.libraries, archives[1], label=f"CUDA {release.cuda} libraries")
         _, staging = runtime_budget(cache, release)
@@ -369,8 +403,8 @@ def install_runtime(cache, release, downstream_bytes=0):
             staging_dir.mkdir()
             for archive in archives:
                 _extract(archive, staging_dir)
-            print("Checking the extracted executable and CUDA DLLs.", flush=True)
-            atomic_json(staging_dir / "installed.json", runtime_inventory(staging_dir))
+            print("Checking the extracted executable and CUDA libraries.", flush=True)
+            atomic_json(staging_dir / "installed.json", runtime_inventory(staging_dir, release.executable))
             if directory.exists():
                 with tempfile.TemporaryDirectory(prefix="invalid-", dir=directory.parent) as old:
                     retired = Path(old) / "runtime"
@@ -382,10 +416,12 @@ def install_runtime(cache, release, downstream_bytes=0):
                         raise
             else:
                 staging_dir.rename(directory)
-        return directory / "llama-server.exe"
+        return directory / release.executable
 
 
 def _extract(archive, directory):
+    if archive.name.lower().endswith(".tar.gz"):
+        return _extract_tar(archive, directory)
     with zipfile.ZipFile(archive) as source:
         for item in source.infolist():
             path = PurePosixPath(item.filename.replace("\\", "/"))
@@ -394,16 +430,46 @@ def _extract(archive, directory):
             if item.is_dir():
                 continue
             target = directory / path.name
-            if target.exists():
-                with source.open(item) as candidate, target.open("rb") as installed:
-                    while block := candidate.read(MIB):
-                        if block != installed.read(len(block)):
-                            raise ConfigError(f"Conflicting runtime ZIP member {item.filename}.")
-                    if installed.read(1):
-                        raise ConfigError(f"Conflicting runtime ZIP member {item.filename}.")
+            with source.open(item) as candidate:
+                _install_member(candidate, target, f"ZIP member {item.filename}")
+
+
+def _extract_tar(archive, directory):
+    with tarfile.open(archive, "r|gz") as source:
+        for item in source:
+            path = PurePosixPath(item.name)
+            if path.is_absolute() or ".." in path.parts or (not path.name and not item.isdir()):
+                raise ConfigError(f"Invalid runtime TAR member {item.name}.")
+            if item.isdir():
+                continue
+            target = directory / path.name
+            if item.issym():
+                link = PurePosixPath(item.linkname)
+                if link.is_absolute() or len(link.parts) != 1 or link.name == ".." or target.exists() or target.is_symlink():
+                    raise ConfigError(f"Invalid runtime TAR symlink {item.name}.")
+                target.symlink_to(link)
+            elif item.isfile():
+                with source.extractfile(item) as candidate:
+                    _install_member(candidate, target, f"TAR member {item.name}")
+                if item.mode & 0o111:
+                    target.chmod(0o755)
             else:
-                with source.open(item) as candidate, target.open("xb") as installed:
-                    shutil.copyfileobj(candidate, installed, MIB)
+                raise ConfigError(f"Invalid runtime TAR member {item.name}.")
+
+
+def _install_member(candidate, target, description):
+    if target.is_symlink():
+        raise ConfigError(f"Conflicting runtime {description}.")
+    if not target.exists():
+        with target.open("xb") as installed:
+            shutil.copyfileobj(candidate, installed, MIB)
+        return
+    with target.open("rb") as installed:
+        while block := candidate.read(MIB):
+            if block != installed.read(len(block)):
+                raise ConfigError(f"Conflicting runtime {description}.")
+        if installed.read(1):
+            raise ConfigError(f"Conflicting runtime {description}.")
 
 
 def require_space(cache, required):

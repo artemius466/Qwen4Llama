@@ -6,6 +6,7 @@ from pathlib import Path
 import os
 import shutil
 import sys
+from tarfile import TarError
 import tempfile
 import time
 from urllib.error import URLError
@@ -53,11 +54,16 @@ def choose(quant, vision):
 
 
 def selection_parser():
-    parser = argparse.ArgumentParser(description="Configure and launch Qwen4 on one Windows NVIDIA GPU.")
+    parser = argparse.ArgumentParser(description="Configure and launch Qwen4 on one NVIDIA GPU (Windows or Ubuntu Server x64).")
     parser.add_argument("--quant", choices=QUANTS, help="Choose the model quantization without prompting.")
     parser.add_argument("--vision", action=argparse.BooleanOptionalAction, default=None,
                         help="Set whether to load the vision projector without prompting.")
-    parser.add_argument("--cache", type=Path, default=Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Qwen4Llama",
+    if sys.platform == "linux":
+        xdg_cache = Path(os.environ.get("XDG_CACHE_HOME", ""))
+        cache_root = xdg_cache if xdg_cache.is_absolute() else Path.home() / ".cache"
+    else:
+        cache_root = Path(os.environ.get("LOCALAPPDATA", Path.home()))
+    parser.add_argument("--cache", type=Path, default=cache_root / "Qwen4Llama",
                         help="Directory for runtime, model assets, reports and saved profiles.")
     parser.add_argument("--rank", type=int, choices=range(1, 11), default=1, metavar="1-10",
                         help="Replay a ranked profile. The default is rank 1.")
@@ -68,9 +74,12 @@ def selection_parser():
 
 def _show_machine(machine, cache):
     memory = machine.current()
-    print(f"{machine.name} | driver {machine.driver} | {memory['free_vram']/GIB:.2f} GiB free dedicated VRAM")
+    cuda = machine.cuda_driver
+    print(f"{machine.name} | driver {machine.driver} (CUDA {cuda // 1000}.{cuda % 1000 // 10}) | "
+          f"compute capability {machine.compute[0]}.{machine.compute[1]} | {memory['free_vram']/GIB:.2f} GiB free dedicated VRAM")
+    headroom = "allocation headroom" if machine.linux else "commit headroom"
     print(f"{machine.cpu.physical} physical / {machine.cpu.logical} logical cores | "
-          f"{memory['free_ram']/GIB:.2f} GiB available RAM | {memory['free_commit']/GIB:.2f} GiB commit headroom")
+          f"{memory['free_ram']/GIB:.2f} GiB available RAM | {memory['free_commit']/GIB:.2f} GiB {headroom}")
     print(f"Cache {cache} | {shutil.disk_usage(cache).free:,} free bytes", flush=True)
 
 
@@ -143,10 +152,10 @@ def _try_cached(cache, path, selection, machine, args, data):
     release = _release_from_json(data["release"])
     runtime_dir, _ = runtime_paths(cache, release)
     print("Checking the saved profile and cached files.", flush=True)
-    if not verify_runtime(runtime_dir) or any(not verified(asset, manifest.path(cache, asset)) for asset in manifest.files()):
+    if (not verify_runtime(runtime_dir, release.executable) or
+            any(not verified(asset, manifest.path(cache, asset)) for asset in manifest.files())):
         return False
-    machine.check_cuda(release.cuda)
-    executable = runtime_dir / "llama-server.exe"
+    executable = runtime_dir / release.executable
     device, version, inventory, _ = runtime_probe(executable, machine)
     if version != data.get("version"):
         return False
@@ -179,13 +188,13 @@ def _try_cached(cache, path, selection, machine, args, data):
 
 def _tune(cache, args, selection, machine, profile_path):
     quant, vision = selection
-    print("Checking official llama.cpp releases for Windows CUDA builds.", flush=True)
-    release = resolve_release()
+    system = "Ubuntu" if machine.linux else "Windows"
+    print(f"Checking official llama.cpp releases for {system} x64 CUDA builds.", flush=True)
+    release = resolve_release(linux=machine.linux)
     print(f"Selected llama.cpp {release.tag} with CUDA {release.cuda}.", flush=True)
     print(f"Fetching the Qwen4 {quant} file manifest ({'vision enabled' if vision else 'text only'}).", flush=True)
     manifest, card = resolve_manifest(quant, vision)
     sampling = policy.sampling_from_card(card)
-    machine.check_cuda(release.cuda)
     print("Checking the download cache and available disk space.", flush=True)
     models_left = sum(remaining(asset, manifest.path(cache, asset)) for asset in manifest.files())
     runtime_left, extraction = runtime_budget(cache, release, estimate_remote=True)
@@ -302,6 +311,7 @@ def main(argv=None):
                     raise
                 machine = Machine()
             stack.callback(machine.close)
+            machine.check_cuda()
             stack.enter_context(gpu_session(machine.uuid))
             _show_machine(machine, cache)
             if saved is not None:
@@ -312,6 +322,6 @@ def main(argv=None):
     except KeyboardInterrupt:
         print("\nStopped. Completed trials and resumable downloads were saved.", flush=True)
         return 130
-    except (ConfigError, URLError, OSError, ValueError, EOFError, BadZipFile, HTTPException, pynvml.NVMLError) as exc:
+    except (ConfigError, URLError, OSError, ValueError, EOFError, BadZipFile, TarError, HTTPException, pynvml.NVMLError) as exc:
         print(f"Qwen4 launcher: {exc}", file=sys.stderr, flush=True)
         return 1

@@ -18,7 +18,7 @@ from pathlib import Path
 import psutil
 
 from .common import CONTEXT, ConfigError, fingerprint
-from .machine import pci_key
+from .machine import driver_hint, pci_key
 from .policy import Inventory, child_environment
 
 
@@ -41,7 +41,7 @@ def classify(log, message):
 
 @contextmanager
 def native_dll_search():
-    frozen_dir = getattr(sys, "_MEIPASS", None)
+    frozen_dir = getattr(sys, "_MEIPASS", None) if sys.platform == "win32" else None
     if frozen_dir:
         ctypes.windll.kernel32.SetDllDirectoryW(None)
     try:
@@ -67,7 +67,9 @@ def runtime_probe(executable, machine):
     identifier = f"CUDA{machine.ordinal}"
     lines = re.findall(r"^\s*(CUDA\d+):\s*(.+)$", outputs["--list-devices"], re.M)
     if not any(device == identifier and machine.name.casefold() in desc.casefold() for device, desc in lines):
-        raise ConfigError(f"The runtime did not expose {machine.name} at CUDA ordinal {machine.ordinal}.")
+        details = outputs["--list-devices"].strip()[-1500:]
+        raise ConfigError(f"The runtime did not expose {machine.name} at CUDA ordinal {machine.ordinal}. "
+                          f"{driver_hint()}\n{details}")
     inventory = Inventory(outputs["--help"])
     return identifier, outputs["--version"].strip(), inventory, outputs
 
@@ -108,7 +110,8 @@ class Server:
                 self.process = subprocess.Popen(self.args, cwd=executable.parent, env=child_environment(executable),
                                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
-                                                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                                                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                                                start_new_session=sys.platform == "linux")
             if self.monitor is not None:
                 self.monitor.process = psutil.Process(self.process.pid)
                 self.monitor.phase = "load"
@@ -136,10 +139,13 @@ class Server:
     def _stop(self):
         if self.process is not None:
             if self.process.poll() is None:
-                try:
-                    self.process.send_signal(signal.CTRL_BREAK_EVENT)
-                    self.process.wait(timeout=4)
-                except (OSError, AttributeError, subprocess.TimeoutExpired):
+                if sys.platform == "win32":
+                    try:
+                        self.process.send_signal(signal.CTRL_BREAK_EVENT)
+                        self.process.wait(timeout=4)
+                    except (OSError, subprocess.TimeoutExpired):
+                        self.process.terminate()
+                else:
                     self.process.terminate()
                 try:
                     self.process.wait(timeout=10)

@@ -1,1 +1,1 @@
-"""Windows CUDA configurator for the Qwen4 GGUF releases."""
+"""CUDA configurator for the Qwen4 GGUF releases."""
