@@ -5,6 +5,12 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to build and publish
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -27,6 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
           persist-credentials: false
       - uses: actions/setup-python@v7.1.0
         with:
@@ -58,7 +65,7 @@ jobs:
           tar -xzf "$archive" -C "$unpacked"
           "$unpacked/Qwen4Llama/Qwen4Llama" --help
       - uses: actions/upload-artifact@v7.0.2
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         with:
           name: ${{ matrix.platform }}
           path: ${{ runner.temp }}/${{ matrix.archive }}
@@ -67,7 +74,7 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -81,7 +88,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --notes-from-tag \
-            --title "Qwen4Llama ${GITHUB_REF_NAME#v}" \
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release create "$RELEASE_TAG" --verify-tag --notes-from-tag \
+            --title "Qwen4Llama ${RELEASE_TAG#v}" \
             packages/Qwen4Llama-windows-x64.zip packages/Qwen4Llama-linux-x64.tar.gz
