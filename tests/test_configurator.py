@@ -95,6 +95,17 @@ class AssetTests(unittest.TestCase):
             self.assertFalse(assets.verified(item, target))
             self.assertFalse(partial.exists())
 
+    def test_verification_rehashes_when_marker_shares_asset_timestamp(self):
+        item = assets.github_asset(published("test.gguf", b"good"))
+        with tempfile.TemporaryDirectory() as work:
+            target = Path(work) / item.name
+            target.write_bytes(b"bad!")
+            identity = assets._file_identity(target)
+            marker = target.with_suffix(".gguf.verified.json")
+            atomic_json(marker, {"sha256": item.digest, "stat": identity})
+            os.utime(marker, ns=(identity[1], identity[1]))
+            self.assertFalse(assets.verified(item, target))
+
     def test_short_transfer_and_wrong_identity(self):
         data = b"01234567"
         item = assets.github_asset(published("archive.zip", data))

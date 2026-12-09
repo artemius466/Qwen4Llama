@@ -198,13 +198,21 @@ def verified(asset, path):
     if not path.is_file() or path.stat().st_size != asset.size:
         return False
     marker = path.with_suffix(path.suffix + ".verified.json")
-    expected = {"sha256": asset.digest, "stat": _file_identity(path)}
+    identity = _file_identity(path)
+    expected = {"sha256": asset.digest, "stat": identity}
     try:
-        if read_json(marker) == expected:
+        # A rewrite can share the asset's timestamp when the verification and write happen in the same clock tick.
+        if marker.stat().st_mtime_ns > identity[1] and read_json(marker) == expected:
             return True
     except (OSError, ValueError):
         pass
-    return sha256(path) == asset.digest
+    if sha256(path) != asset.digest or _file_identity(path) != identity:
+        return False
+    try:
+        atomic_json(marker, expected)
+    except OSError:
+        pass  # The hash still validates a file on a read-only cache.
+    return True
 
 
 def _partial_size(asset, path):
